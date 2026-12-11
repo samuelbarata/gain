@@ -50,6 +50,8 @@ fn main() -> iced::Result {
         screenshot_path,
         wake_event_raw: None,
         quit_event_raw: None,
+        #[cfg(target_os = "macos")]
+        unix_wake_source: None,
     };
 
     // Enforce single instance for live runs (allow `--mock` / `--screenshot` alongside live GainMixer).
@@ -60,6 +62,10 @@ fn main() -> iced::Result {
             Some(guard) => {
                 opts.wake_event_raw = guard.wake_event_raw();
                 opts.quit_event_raw = guard.quit_event_raw();
+                #[cfg(target_os = "macos")]
+                {
+                    opts.unix_wake_source = guard.unix_wake_source();
+                }
                 Some(guard)
             }
             None => return Ok(()),

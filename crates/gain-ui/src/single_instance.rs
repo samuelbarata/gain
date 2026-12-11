@@ -1,10 +1,9 @@
-//! Single-instance enforcement and graceful external shutdown for GainMixer on Windows.
+//! Single-instance enforcement and graceful external shutdown for GainMixer.
 //!
-//! Uses a per-session named Mutex (`Local\GainMixer_SingleInstance`) paired with
-//! two named auto-reset Events:
-//! - `Local\GainMixer_ShowWindow`: signaled when a second instance launches, waking the running window.
-//! - `Local\GainMixer_Quit`: signaled by `gain.exe --quit` or the Inno Setup installer/uninstaller
-//!   so the running daemon flushes config, removes its tray icon, and exits cleanly.
+//! - On Windows: uses a per-session named Mutex (`Local\GainMixer_SingleInstance`) paired
+//!   with named auto-reset Events (`Local\GainMixer_ShowWindow`, `Local\GainMixer_Quit`).
+//! - On macOS: uses a per-user Unix domain socket (`$TMPDIR/gainmixer-instance.sock`)
+//!   accepting `show` and `quit` commands.
 
 #[cfg(windows)]
 mod win {
@@ -78,8 +77,6 @@ mod win {
             }
         }
 
-        /// Returns the raw wake event handle (if valid) so the tray message loop
-        /// can wait on it alongside Win32 messages via `MsgWaitForMultipleObjects`.
         pub fn wake_event_raw(&self) -> Option<isize> {
             if self.wake_event.is_invalid() {
                 None
@@ -88,8 +85,6 @@ mod win {
             }
         }
 
-        /// Returns the raw quit event handle (if valid) so the tray message loop
-        /// can trigger a graceful shutdown when signaled by the installer or `--quit`.
         pub fn quit_event_raw(&self) -> Option<isize> {
             if self.quit_event.is_invalid() {
                 None
@@ -116,7 +111,114 @@ mod win {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::fs;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    use crate::tray::TrayAction;
+
+    fn socket_path() -> PathBuf {
+        std::env::temp_dir().join("gainmixer-instance.sock")
+    }
+
+    #[derive(Clone)]
+    pub struct UnixWakeSource(Arc<Mutex<Option<UnixListener>>>);
+
+    impl std::fmt::Debug for UnixWakeSource {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("UnixWakeSource")
+        }
+    }
+
+    impl UnixWakeSource {
+        /// Spawns a blocking background listener forwarding `show` / `quit` commands.
+        pub fn start(&self, on_action: impl Fn(TrayAction) + Send + Sync + 'static) {
+            let Some(listener) = self.0.lock().ok().and_then(|mut g| g.take()) else {
+                return;
+            };
+            let _ = thread::Builder::new()
+                .name("gain-instance-ipc".into())
+                .spawn(move || {
+                    for stream in listener.incoming().flatten() {
+                        let mut reader = BufReader::new(stream);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_ok() {
+                            match line.trim() {
+                                "show" => on_action(TrayAction::Open),
+                                "quit" => {
+                                    on_action(TrayAction::Quit);
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+        }
+    }
+
+    pub struct SingleInstanceGuard {
+        socket_path: PathBuf,
+        wake_source: Option<UnixWakeSource>,
+    }
+
+    impl SingleInstanceGuard {
+        pub fn acquire() -> Option<Self> {
+            let path = socket_path();
+            if let Ok(mut stream) = UnixStream::connect(&path) {
+                let _ = stream.write_all(b"show\n");
+                return None;
+            }
+
+            let _ = fs::remove_file(&path);
+            let listener = UnixListener::bind(&path).ok();
+            let wake_source = listener.map(|l| UnixWakeSource(Arc::new(Mutex::new(Some(l)))));
+
+            Some(Self {
+                socket_path: path,
+                wake_source,
+            })
+        }
+
+        pub fn signal_quit() -> bool {
+            let path = socket_path();
+            if let Ok(mut stream) = UnixStream::connect(&path) {
+                stream.write_all(b"quit\n").is_ok()
+            } else {
+                false
+            }
+        }
+
+        pub fn wake_event_raw(&self) -> Option<isize> {
+            None
+        }
+
+        pub fn quit_event_raw(&self) -> Option<isize> {
+            None
+        }
+
+        pub fn unix_wake_source(&self) -> Option<UnixWakeSource> {
+            self.wake_source.clone()
+        }
+
+        pub fn cleanup() {
+            let _ = fs::remove_file(socket_path());
+        }
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.socket_path);
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod non_win {
     pub struct SingleInstanceGuard;
 
@@ -139,7 +241,9 @@ mod non_win {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub use mac::{SingleInstanceGuard, UnixWakeSource};
+#[cfg(not(any(windows, target_os = "macos")))]
 pub use non_win::SingleInstanceGuard;
 #[cfg(windows)]
 pub use win::SingleInstanceGuard;

@@ -8,6 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use gain_app::{ConfigStore, MixerController, default_config_path, load_or_default};
+#[cfg(target_os = "macos")]
+use gain_audio_mac::MacosAudioBackend;
+#[cfg(windows)]
 use gain_audio_win::WindowsAudioBackend;
 use gain_core::{
     AudioBackend, AudioCommand, AudioEvent, AudioSession, CloseBehavior, DropPosition,
@@ -44,17 +47,29 @@ pub struct LaunchOptions {
     pub screenshot_path: Option<PathBuf>,
     pub wake_event_raw: Option<isize>,
     pub quit_event_raw: Option<isize>,
+    #[cfg(target_os = "macos")]
+    pub unix_wake_source: Option<crate::single_instance::UnixWakeSource>,
 }
 
-/// Runtime audio backend selector (live Windows WASAPI or simulated mock backend).
+/// Runtime audio backend selector (live OS audio backend or simulated mock backend).
 pub enum ActiveBackend {
+    #[cfg(windows)]
     Windows(WindowsAudioBackend),
+    #[cfg(target_os = "macos")]
+    Macos(MacosAudioBackend),
     Mock(MockAudioBackend),
 }
 
 impl ActiveBackend {
     pub fn is_mock(&self) -> bool {
         matches!(self, Self::Mock(_))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn shutdown(&mut self) {
+        if let Self::Macos(mac) = self {
+            mac.shutdown();
+        }
     }
 
     pub fn simulate_launch(&mut self, exe: String, title: String) {
@@ -73,28 +88,40 @@ impl ActiveBackend {
 impl AudioBackend for ActiveBackend {
     fn device_name(&self) -> &str {
         match self {
+            #[cfg(windows)]
             Self::Windows(b) => b.device_name(),
+            #[cfg(target_os = "macos")]
+            Self::Macos(b) => b.device_name(),
             Self::Mock(b) => b.device_name(),
         }
     }
 
     fn sessions(&self) -> &[AudioSession] {
         match self {
+            #[cfg(windows)]
             Self::Windows(b) => b.sessions(),
+            #[cfg(target_os = "macos")]
+            Self::Macos(b) => b.sessions(),
             Self::Mock(b) => b.sessions(),
         }
     }
 
     fn send_command(&mut self, cmd: AudioCommand) {
         match self {
+            #[cfg(windows)]
             Self::Windows(b) => b.send_command(cmd),
+            #[cfg(target_os = "macos")]
+            Self::Macos(b) => b.send_command(cmd),
             Self::Mock(b) => b.send_command(cmd),
         }
     }
 
     fn drain_events(&mut self) -> Vec<AudioEvent> {
         match self {
+            #[cfg(windows)]
             Self::Windows(b) => b.drain_events(),
+            #[cfg(target_os = "macos")]
+            Self::Macos(b) => b.drain_events(),
             Self::Mock(b) => b.drain_events(),
         }
     }
@@ -393,7 +420,8 @@ impl GainApp {
                 let _ = wake_tx.unbounded_send(Message::BackendEvent);
             });
 
-            match WindowsAudioBackend::new_with_notifier(Some(notifier)) {
+            #[cfg(windows)]
+            let ctrl = match WindowsAudioBackend::new_with_notifier(Some(notifier)) {
                 Ok(win_backend) => {
                     let master_vol = win_backend.master_volume();
                     let master_muted = win_backend.master_muted();
@@ -413,7 +441,43 @@ impl GainApp {
                         None,
                     )
                 }
-            }
+            };
+
+            #[cfg(target_os = "macos")]
+            let ctrl = match MacosAudioBackend::new_with_notifier(Some(notifier)) {
+                Ok(mac_backend) => {
+                    let master_vol = mac_backend.master_volume();
+                    let master_muted = mac_backend.master_muted();
+                    let mut ctrl = MixerController::new(
+                        config,
+                        ActiveBackend::Macos(mac_backend),
+                        Some(store),
+                    );
+                    ctrl.sync_master_from_backend(master_vol, master_muted);
+                    ctrl
+                }
+                Err(err) => {
+                    eprintln!("gain: failed to initialize macOS CoreAudio backend ({err}); falling back to mock backend");
+                    MixerController::new(
+                        sample_mixer_config(),
+                        ActiveBackend::Mock(MockAudioBackend::with_sample_sessions()),
+                        None,
+                    )
+                }
+            };
+
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let ctrl = {
+                let _ = (config, store, notifier);
+                eprintln!("gain: live audio backend is only supported on Windows and macOS; falling back to mock backend");
+                MixerController::new(
+                    sample_mixer_config(),
+                    ActiveBackend::Mock(MockAudioBackend::with_sample_sessions()),
+                    None,
+                )
+            };
+
+            ctrl
         };
 
         let is_screenshot = opts.screenshot_path.is_some();
@@ -422,7 +486,7 @@ impl GainApp {
             None
         } else {
             let tray_tx = ui_tx.clone();
-            TrayHandle::spawn(opts.wake_event_raw, opts.quit_event_raw, move |action| {
+            let handle = TrayHandle::spawn(opts.wake_event_raw, opts.quit_event_raw, move |action| {
                 match action {
                     TrayAction::Open => {
                         let _ = tray_tx.unbounded_send(Message::TrayOpen);
@@ -434,7 +498,25 @@ impl GainApp {
                         let _ = tray_tx.unbounded_send(Message::TrayQuit);
                     }
                 }
-            })
+            });
+
+            #[cfg(target_os = "macos")]
+            if let Some(wake_source) = &opts.unix_wake_source {
+                let ipc_tx = ui_tx.clone();
+                wake_source.start(move |action| match action {
+                    TrayAction::Open => {
+                        let _ = ipc_tx.unbounded_send(Message::TrayOpen);
+                    }
+                    TrayAction::CheckUpdates => {
+                        let _ = ipc_tx.unbounded_send(Message::TrayCheckUpdates);
+                    }
+                    TrayAction::Quit => {
+                        let _ = ipc_tx.unbounded_send(Message::TrayQuit);
+                    }
+                });
+            }
+
+            handle
         };
 
         let should_check_updates =
@@ -569,7 +651,12 @@ impl GainApp {
     fn quit_app(&mut self) -> ! {
         let _ = self.controller.flush_save_now();
         self.midi.disconnect();
-        // Drop tray handle first so Shell_NotifyIconW removes the taskbar icon cleanly,
+        #[cfg(target_os = "macos")]
+        {
+            self.controller.backend_mut().shutdown();
+            crate::single_instance::SingleInstanceGuard::cleanup();
+        }
+        // Drop tray handle first so the tray/menu bar icon is removed cleanly,
         // then exit immediately so winit/iced daemon threads cannot keep the process alive.
         self._tray.take();
         std::process::exit(0);
@@ -933,6 +1020,9 @@ impl GainApp {
     }
 
     fn open_or_focus_window(&mut self) -> Task<Message> {
+        #[cfg(target_os = "macos")]
+        gain_audio_mac::activate_app();
+
         if let Some(id) = self.main_window {
             self.midi.sync_feedback(self.controller.config(), true);
             Task::batch([window::minimize(id, false), window::gain_focus(id)])
@@ -1191,10 +1281,14 @@ impl GainApp {
                         .rsplit(['\\', '/'])
                         .next()
                         .unwrap_or(&session.exe);
-                    let clean_name = exe_name
-                        .trim_end_matches(".exe")
-                        .trim_end_matches(".EXE")
-                        .to_string();
+                    let clean_name = if exe_name.eq_ignore_ascii_case("systemsoundserverd") {
+                        "System Sounds".to_string()
+                    } else {
+                        exe_name
+                            .trim_end_matches(".exe")
+                            .trim_end_matches(".EXE")
+                            .to_string()
+                    };
                     let matched_group = self
                         .controller
                         .report()
@@ -3238,7 +3332,14 @@ impl GainApp {
                     row![
                         column![
                             text("Executable (blank = any)").size(11).color(theme::TEXT_MUTED),
-                            text_input("app.exe or *path*", exe_pattern)
+                            text_input(
+                                if cfg!(target_os = "macos") {
+                                    "Music or *Chrome*"
+                                } else {
+                                    "app.exe or *path*"
+                                },
+                                exe_pattern,
+                            )
                                 .size(12)
                                 .font(Font::MONOSPACE)
                                 .padding([7, 10])

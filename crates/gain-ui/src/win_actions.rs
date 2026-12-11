@@ -141,6 +141,7 @@ pub fn foreground_app() -> Option<ForegroundApp> {
     None
 }
 
+#[cfg(windows)]
 fn is_ignored_shell_exe(exe: &str) -> bool {
     matches!(
         exe.to_ascii_lowercase().as_str(),

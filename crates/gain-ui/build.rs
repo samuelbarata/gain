@@ -4,9 +4,46 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/icons/app_icon.svg");
     println!("cargo:rerun-if-env-changed=GAIN_ICO_OUT");
+    println!("cargo:rerun-if-env-changed=GAIN_ICON_PNG_OUT");
 
     #[cfg(windows)]
     embed_windows_resources();
+
+    #[cfg(target_os = "macos")]
+    export_macos_icon_png();
+}
+
+#[cfg(target_os = "macos")]
+fn export_macos_icon_png() {
+    use std::fs;
+    use std::path::PathBuf;
+
+    let Ok(out_path) = std::env::var("GAIN_ICON_PNG_OUT") else {
+        return;
+    };
+    if out_path.trim().is_empty() {
+        return;
+    }
+
+    let svg_bytes =
+        fs::read("assets/icons/app_icon.svg").expect("failed to read assets/icons/app_icon.svg");
+    let opts = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(&svg_bytes, &opts).expect("valid app_icon.svg");
+    let svg_size = tree.size();
+
+    let size = 1024u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size).expect("valid pixmap size");
+    let sx = size as f32 / svg_size.width();
+    let sy = size as f32 / svg_size.height();
+    let transform = resvg::tiny_skia::Transform::from_scale(sx, sy);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    let png = pixmap.encode_png().expect("encode 1024px PNG icon");
+
+    let target = PathBuf::from(&out_path);
+    if let Some(parent) = target.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(&target, &png).expect("failed to write macOS icon PNG");
 }
 
 #[cfg(windows)]

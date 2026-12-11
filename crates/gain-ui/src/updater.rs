@@ -180,12 +180,39 @@ fn fetch_latest_release_json() -> Result<String, String> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn fetch_latest_release_json() -> Result<String, String> {
-    Err("update checks are only supported on Windows".into())
+    use std::process::Command;
+
+    let user_agent = format!("GainMixer/{}", env!("CARGO_PKG_VERSION"));
+    let output = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "10",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-A",
+            &user_agent,
+            "https://api.github.com/repos/pedrofgodinho/gain/releases/latest",
+        ])
+        .output()
+        .map_err(|e| format!("failed to run curl: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("update check failed: {}", stderr.trim()));
+    }
+
+    String::from_utf8(output.stdout).map_err(|e| format!("invalid UTF-8 response: {e}"))
 }
 
-/// Opens `url` in the user's default web browser.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn fetch_latest_release_json() -> Result<String, String> {
+    Err("update checks are not supported on this platform".into())
+}
+
+/// Opens `url` (or local directory path) in the user's default browser / file manager.
 #[cfg(windows)]
 pub fn open_releases_page(url: &str) {
     use windows::Win32::UI::Shell::ShellExecuteW;
@@ -205,7 +232,12 @@ pub fn open_releases_page(url: &str) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn open_releases_page(url: &str) {
+    let _ = std::process::Command::new("open").arg(url).spawn();
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn open_releases_page(_url: &str) {}
 
 #[cfg(test)]

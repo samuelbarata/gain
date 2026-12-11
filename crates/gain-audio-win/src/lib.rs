@@ -15,9 +15,13 @@ mod metadata;
 mod title_hook;
 
 use std::fmt;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::Receiver;
+#[cfg(windows)]
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+#[cfg(windows)]
+use std::thread;
+use std::thread::JoinHandle;
 
 use gain_core::{AudioBackend, AudioCommand, AudioEvent, AudioSession};
 

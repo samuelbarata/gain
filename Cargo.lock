@@ -796,6 +796,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gain-audio-mac"
+version = "1.5.1"
+dependencies = [
+ "cc",
+ "gain-core",
+]
+
+[[package]]
 name = "gain-audio-win"
 version = "1.5.1"
 dependencies = [
@@ -824,6 +832,7 @@ name = "gain-ui"
 version = "1.5.1"
 dependencies = [
  "gain-app",
+ "gain-audio-mac",
  "gain-audio-win",
  "gain-core",
  "gain-midi",

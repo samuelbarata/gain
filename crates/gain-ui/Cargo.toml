@@ -12,6 +12,7 @@ path = "src/main.rs"
 gain-core.workspace = true
 gain-app.workspace = true
 gain-audio-win.workspace = true
+gain-audio-mac.workspace = true
 gain-midi.workspace = true
 iced.workspace = true
 resvg.workspace = true
@@ -35,3 +36,6 @@ windows-core.workspace = true
 [target.'cfg(windows)'.build-dependencies]
 resvg.workspace = true
 winresource.workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+resvg.workspace = true

@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - macos-support
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Build, Clippy & Test (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64
+            os: windows-latest
+            cache_key: windows-x64
+            is_macos: false
+          - label: macOS arm64
+            os: macos-latest
+            cache_key: macos-arm64
+            is_macos: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.cache_key }}
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --release -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --release
+
+      - name: Build macOS app bundle
+        if: matrix.is_macos
+        run: ./scripts/bundle-macos.sh

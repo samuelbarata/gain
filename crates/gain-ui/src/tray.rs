@@ -1,18 +1,27 @@
-//! System tray icon and menu integration for `gain` daemon mode.
+//! System tray / menu bar icon and menu integration for `gain` daemon mode.
 //!
-//! Runs a dedicated blocking Win32 message loop (`GetMessageW`) so the tray
-//! icon stays responsive at 0% idle CPU even when all Iced windows are closed.
+//! - On Windows: runs a dedicated blocking Win32 message loop (`GetMessageW`) so the
+//!   tray icon stays responsive at 0% idle CPU even when all Iced windows are closed.
+//! - On macOS: creates a native `NSStatusItem` on the main AppKit thread.
 
+#[cfg(any(windows, target_os = "macos"))]
 use std::sync::Arc;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
 use std::thread::{self, JoinHandle};
 
 use iced::window;
+#[cfg(any(windows, target_os = "macos"))]
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
+#[cfg(any(windows, target_os = "macos"))]
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
+#[cfg(any(windows, target_os = "macos"))]
 const MENU_OPEN_ID: &str = "gain-tray-open";
+#[cfg(any(windows, target_os = "macos"))]
 const MENU_CHECK_UPDATES_ID: &str = "gain-tray-check-updates";
+#[cfg(any(windows, target_os = "macos"))]
 const MENU_QUIT_ID: &str = "gain-tray-quit";
 const APP_ICON_SVG: &[u8] = include_bytes!("../assets/icons/app_icon.svg");
 
@@ -25,7 +34,7 @@ pub enum TrayAction {
 }
 
 /// Rasterizes `assets/icons/app_icon.svg` into straight (unpremultiplied) RGBA bytes
-/// at `size × size` pixels for the Windows system tray and Iced window icon.
+/// at `size × size` pixels for the system tray and Iced window icon.
 pub fn rasterize_app_icon_rgba(size: u32) -> Option<(Vec<u8>, u32, u32)> {
     let opts = resvg::usvg::Options::default();
     let tree = resvg::usvg::Tree::from_data(APP_ICON_SVG, &opts).ok()?;
@@ -57,19 +66,21 @@ pub fn window_icon() -> Option<window::Icon> {
     window::icon::from_rgba(rgba, w, h).ok()
 }
 
-/// Owns the background system tray thread and cleans up the tray icon on drop.
+/// Owns the system tray / menu bar icon and cleans it up on drop.
 pub struct TrayHandle {
     #[cfg(windows)]
     thread_id: u32,
     #[cfg(windows)]
     quit_flag: Arc<AtomicBool>,
+    #[cfg(windows)]
     join: Option<JoinHandle<()>>,
+    #[cfg(target_os = "macos")]
+    _tray_icon: tray_icon::TrayIcon,
 }
 
 impl TrayHandle {
-    /// Spawns the system tray icon on a dedicated message-loop thread and invokes
-    /// `on_action` whenever the user clicks the tray icon, selects a menu item, or
-    /// an external process signals `wake_event_raw` / `quit_event_raw`.
+    /// Spawns the system tray icon and invokes `on_action` on click, menu selection,
+    /// or external single-instance wake/quit signals.
     #[cfg(windows)]
     pub fn spawn(
         wake_event_raw: Option<isize>,
@@ -230,7 +241,67 @@ impl TrayHandle {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    pub fn spawn(
+        _wake_event_raw: Option<isize>,
+        _quit_event_raw: Option<isize>,
+        on_action: impl Fn(TrayAction) + Send + Sync + 'static,
+    ) -> Option<Self> {
+        let on_action = Arc::new(on_action);
+
+        let tray_cb = Arc::clone(&on_action);
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                tray_cb(TrayAction::Open);
+            }
+            _ => {}
+        }));
+
+        let menu_cb = Arc::clone(&on_action);
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            if event.id == MenuId::new(MENU_OPEN_ID) {
+                menu_cb(TrayAction::Open);
+            } else if event.id == MenuId::new(MENU_CHECK_UPDATES_ID) {
+                menu_cb(TrayAction::CheckUpdates);
+            } else if event.id == MenuId::new(MENU_QUIT_ID) {
+                menu_cb(TrayAction::Quit);
+            }
+        }));
+
+        let (rgba, w, h) = rasterize_app_icon_rgba(36)?;
+        let icon = Icon::from_rgba(rgba, w, h).ok()?;
+
+        let menu = Menu::new();
+        let open_item = MenuItem::with_id(MENU_OPEN_ID, "Open", true, None);
+        let check_updates_item =
+            MenuItem::with_id(MENU_CHECK_UPDATES_ID, "Check for Updates", true, None);
+        let quit_item = MenuItem::with_id(MENU_QUIT_ID, "Quit", true, None);
+        let _ = menu.append(&open_item);
+        let _ = menu.append(&check_updates_item);
+        let _ = menu.append(&quit_item);
+
+        let tray_icon = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .with_tooltip("GainMixer")
+            .with_icon(icon)
+            .build()
+            .ok()?;
+
+        Some(Self {
+            _tray_icon: tray_icon,
+        })
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub fn spawn(
         _wake_event_raw: Option<isize>,
         _quit_event_raw: Option<isize>,
@@ -250,9 +321,9 @@ impl Drop for TrayHandle {
                 use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
                 let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
             }
-        }
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
         }
     }
 }

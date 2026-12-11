@@ -1,0 +1,11 @@
+[package]
+name = "gain-audio-mac"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gain-core.workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
